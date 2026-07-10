@@ -292,6 +292,27 @@ pub fn __spawn<F: FnOnce() + Send + 'static>(f: F) {
     runtime::sched::spawn_goroutine(f)
 }
 
+/// Spawn a goroutine with an explicit initial stack size in bytes.
+///
+/// Like [`go!`], but the goroutine starts on a stack of at least
+/// `stack_bytes` (clamped to the default size … 1 GiB, rounded up to a
+/// power of two), so it will not need reactive stack growth for call chains
+/// that fit within it.
+///
+/// Use this for goroutines that run **deep, park-free call chains** — most
+/// notably TLS handshakes through crypto libraries whose hand-written
+/// assembly allocates multi-page frames without stack probes.  Such frames
+/// can jump past the guard page in a single `sub rsp, N`, which the
+/// signal-based growth handler cannot recover (see the stack-growth notes in
+/// the runtime).  Starting on a sufficiently large stack avoids growth
+/// entirely.
+///
+/// Must be called from within a running goroutine (i.e. under the
+/// [`macro@main`] entry point).
+pub fn spawn_with_stack<F: FnOnce() + Send + 'static>(stack_bytes: usize, f: F) {
+    runtime::sched::spawn_goroutine_sized(f, stack_bytes)
+}
+
 // ---------------------------------------------------------------------------
 // GOMAXPROCS
 // ---------------------------------------------------------------------------
