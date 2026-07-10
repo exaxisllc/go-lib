@@ -59,7 +59,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::g::{casgstatus, current_g, readgstatus, set_current_g, Stack, G, GDEAD, GPREEMPTED, GRUNNABLE, GRUNNING, STACK_GUARD};
 use super::m::{current_m, M};
 use super::p::{GlobalRunQueue, P, PIDLE, PRUNNING};
-use super::stack::{grow_stack_if_needed, stack_alloc, stack_pool_free, GOROUTINE_STACK_BYTES};
+use super::stack::{grow_stack_if_needed, stack_pool_free, GOROUTINE_STACK_BYTES};
 #[cfg(not(windows))]
 use super::stack::{install_sigsegv_handler, try_grow_stack_from_signal};
 use super::sysmon::start_sysmon;
@@ -2491,7 +2491,21 @@ unsafe extern "C" fn goexit_trampoline() -> ! {
 /// [`gfree_put`] at goroutine exit.
 ///
 /// Ported from `newproc1` + `gfget` in `runtime/proc.go`.
-pub(crate) fn new_goroutine(f: impl FnOnce() + Send + 'static) -> *mut G {
+///
+/// `stack_bytes` is clamped to `[GOROUTINE_STACK_BYTES, STACK_MAX]` and
+/// rounded up to a power of two (the stack pool's size classes).  A large
+/// initial stack sidesteps reactive (signal-time) growth entirely for
+/// goroutines known to run deep, park-free call chains — e.g. TLS handshakes
+/// through rustls/ring, whose hand-written assembly performs large
+/// `sub rsp, N` adjustments without stack probes (see the module notes on
+/// guard-page overshoot in `stack.rs`).
+pub(crate) fn new_goroutine_sized(
+    f:           impl FnOnce() + Send + 'static,
+    stack_bytes: usize,
+) -> *mut G {
+    let stack_bytes = stack_bytes
+        .clamp(GOROUTINE_STACK_BYTES, super::stack::STACK_MAX)
+        .next_power_of_two();
     let goid = NEXT_GOID.fetch_add(1, Relaxed);
 
     // Reuse a retired descriptor (and its pooled stack) when one is available;
@@ -2504,14 +2518,19 @@ pub(crate) fn new_goroutine(f: impl FnOnce() + Send + 'static) -> *mut G {
     // sysmon write the dormant descriptor may have received.
     let gp: *mut G = match unsafe { gfree_get() } {
         Some(gp) => {
-            // Recycle: reuse the pooled stack when the descriptor kept one
-            // (default-sized); if it parked stackless (its goroutine had grown
-            // the stack, which `gfree_put` returned to the stack pool), acquire
-            // a fresh default stack — itself likely served from the stack pool.
+            // Recycle: reuse the pooled stack when the descriptor kept one of
+            // the right size; if it parked stackless (its goroutine had grown
+            // the stack, which `gfree_put` returned to the stack pool) or its
+            // pooled stack has the wrong size, acquire a fresh one — itself
+            // likely served from the stack pool.
             let mut stack = unsafe { (*gp).stack };
-            if stack.lo == 0 {
+            if stack.lo == 0 || stack.hi - stack.lo != stack_bytes {
+                if stack.lo != 0 {
+                    unsafe { super::stack::stack_pool_free(&stack) };
+                }
                 stack = unsafe {
-                    stack_alloc().expect("new_goroutine: stack_alloc failed (reuse)")
+                    super::stack::stack_pool_alloc(stack_bytes)
+                        .expect("new_goroutine: stack alloc failed (reuse)")
                 };
             }
             // Reset all fields in place, then re-point the self-referential
@@ -2521,7 +2540,10 @@ pub(crate) fn new_goroutine(f: impl FnOnce() + Send + 'static) -> *mut G {
             gp
         }
         None => {
-            let stack = unsafe { stack_alloc().expect("new_goroutine: stack_alloc failed") };
+            let stack = unsafe {
+                super::stack::stack_pool_alloc(stack_bytes)
+                    .expect("new_goroutine: stack alloc failed")
+            };
             Box::into_raw(G::new(stack, goid))
         }
     };
@@ -2574,11 +2596,17 @@ pub(crate) fn new_goroutine(f: impl FnOnce() + Send + 'static) -> *mut G {
 /// is simply never executed — but it is almost certainly a programming mistake.
 /// A `debug_assert` fires in debug builds if called before the scheduler starts.
 pub(crate) fn spawn_goroutine(f: impl FnOnce() + Send + 'static) {
+    spawn_goroutine_sized(f, GOROUTINE_STACK_BYTES)
+}
+
+/// [`spawn_goroutine`] with an explicit initial stack size (see
+/// [`new_goroutine_sized`]).
+pub(crate) fn spawn_goroutine_sized(f: impl FnOnce() + Send + 'static, stack_bytes: usize) {
     debug_assert!(
         !current_rt_ptr().is_null(),
         "spawn_goroutine called without an active Rt; call run_impl first"
     );
-    let g_ptr = new_goroutine(f);
+    let g_ptr = new_goroutine_sized(f, stack_bytes);
     // SAFETY: g_ptr is a freshly-allocated, uniquely-owned G.  push_batch and
     // startm are unsafe because they manipulate the scheduler's internal queues
     // without a typed lock; their preconditions (non-null pointer, valid G
@@ -2877,7 +2905,7 @@ mod tests {
         use crate::runtime::g::GRUNNABLE;
         use std::sync::atomic::Ordering::Relaxed;
 
-        let g_ptr = new_goroutine(|| {});
+        let g_ptr = new_goroutine_sized(|| {}, GOROUTINE_STACK_BYTES);
 
         unsafe {
             assert_eq!(

@@ -289,6 +289,9 @@ pub(crate) unsafe fn stack_alloc_size(size: usize) -> Result<Stack, &'static str
 /// Allocate a new goroutine stack of the default initial size.
 ///
 /// Ported from `stackalloc` in `runtime/stack.go`.
+/// (Production callers now size stacks explicitly via `stack_pool_alloc`;
+/// kept for the in-module tests.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) unsafe fn stack_alloc() -> Result<Stack, &'static str> {
     unsafe { stack_pool_alloc(GOROUTINE_STACK_BYTES) }
 }

@@ -699,3 +699,50 @@ fn cond_preemption_storm() {
 // TCP networking tests live in tests/net.rs — a separate integration test
 // binary with its own process and scheduler/netpoll instance, avoiding
 // interference with the many_goroutines test above.
+
+// ---------------------------------------------------------------------------
+// spawn_with_stack
+// ---------------------------------------------------------------------------
+
+/// A deep, park-free call chain runs to completion on a goroutine spawned
+/// with a large initial stack (the use case: rustls/ring TLS handshakes,
+/// whose unprobed assembly frames the reactive growth handler cannot
+/// recover — see go-http).
+#[test]
+#[go_lib::main]
+fn spawn_with_stack_runs_deep_call_chain() {
+    // ~4 KiB per frame; 150 frames ≈ 600 KiB of stack, well past the 64 KiB
+    // default but within the 1 MiB requested here.
+    #[inline(never)]
+    fn burn(depth: usize, acc: u64) -> u64 {
+        let mut frame = [0u8; 4096];
+        frame[depth % 4096] = depth as u8;
+        let v = frame[depth % 4096] as u64 + acc;
+        if depth == 0 {
+            v
+        } else {
+            burn(depth - 1, v) + std::hint::black_box(0)
+        }
+    }
+
+    let (tx, rx) = go_lib::chan::chan::<u64>(1);
+    go_lib::spawn_with_stack(1 << 20, move || {
+        tx.send(burn(150, 0));
+    });
+    let sum: u64 = (0..=150u64).map(|d| d % 256).sum();
+    assert_eq!(rx.recv(), Some(sum));
+}
+
+/// Undersized and non-power-of-two requests are clamped/rounded; the
+/// goroutine still runs normally.
+#[test]
+#[go_lib::main]
+fn spawn_with_stack_clamps_small_and_odd_sizes() {
+    let (tx, rx) = go_lib::chan::chan::<u32>(2);
+    let tx2 = tx.clone();
+    go_lib::spawn_with_stack(1, move || tx.send(1));      // below default → clamped
+    go_lib::spawn_with_stack(100_000, move || tx2.send(2)); // rounded to 128 KiB
+    let mut got = vec![rx.recv().unwrap(), rx.recv().unwrap()];
+    got.sort();
+    assert_eq!(got, vec![1, 2]);
+}
