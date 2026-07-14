@@ -409,8 +409,9 @@ pub(crate) struct G {
     /// Unlock callback invoked on g0 after this G is GWAITING; `None` for a
     /// plain `gopark`.
     pub park_unlock_fn: Option<unsafe fn(*mut u8)>,
-    /// Opaque argument for `park_unlock_fn`.  If it points into the
-    /// goroutine's own stack, `copystack` adjusts it during stack growth.
+    /// Opaque argument for `park_unlock_fn`.  May point into the goroutine's
+    /// own stack; that is safe because stack growth is in-place (addresses
+    /// never change).
     pub park_unlock_arg: *mut u8,
 }
 

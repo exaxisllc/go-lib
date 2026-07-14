@@ -746,3 +746,91 @@ fn spawn_with_stack_clamps_small_and_odd_sizes() {
     got.sort();
     assert_eq!(got, vec![1, 2]);
 }
+
+// ---------------------------------------------------------------------------
+// Reactive in-place stack growth — the two failure modes of the historical
+// relocating (copystack) design, now recoverable on DEFAULT-sized stacks.
+// ---------------------------------------------------------------------------
+
+/// Failure mode 2 regression (stale pointers after relocation): a deep,
+/// park-free call chain on a **default** stack, threading a `&mut Vec<u8>`
+/// borrowed from an outer frame all the way down (the shape of rustls's
+/// ClientHello encode, which crashed in `put_u16` after signal-time
+/// copystack).  With in-place growth, addresses never change, so the borrow
+/// stays valid across every growth fault.
+#[test]
+#[go_lib::main]
+fn default_stack_grows_under_deep_borrowing_call_chain() {
+    #[inline(never)]
+    fn burn(depth: usize, out: &mut Vec<u8>) {
+        // ~4 KiB frame per level; the recursion crosses the initial commit
+        // many times over, forcing several reactive growth faults while the
+        // caller-frame borrow is live in callee-saved registers.
+        let mut frame = [0u8; 4096];
+        frame[depth % 4096] = depth as u8;
+        out.push(std::hint::black_box(frame[depth % 4096]));
+        if depth > 0 {
+            burn(depth - 1, out);
+        }
+        std::hint::black_box(&frame);
+    }
+
+    let (tx, rx) = go_lib::chan::chan::<usize>(1);
+    go!(move || {
+        let mut out = Vec::new();
+        burn(200, &mut out); // ≈ 800 KiB of stack on a 16–64 KiB initial commit
+        tx.send(out.len());
+    });
+    assert_eq!(rx.recv(), Some(201));
+}
+
+/// Failure mode 1 regression (unprobed multi-page frames): emulate ring's
+/// hand-written assembly — a single `sub rsp/sp, N` that jumps hundreds of
+/// KiB past the committed region with no stack probes, followed by a write
+/// at the new SP.  Under the guard-page design the write landed below the
+/// guard and was an unrecoverable "non-stack fault"; with the reservation
+/// the fault lands in the uncommitted reserve and is answered by an in-place
+/// page commit.
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+#[go_lib::main]
+fn default_stack_recovers_unprobed_multi_page_frame() {
+    /// Move SP down by `n` bytes in one instruction, store+load at the new
+    /// SP, and restore.  `n` must be a multiple of 16 (SP alignment).
+    #[inline(never)]
+    fn unprobed_frame_touch(n: usize) -> u64 {
+        let out: u64;
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!(
+                "sub rsp, {n}",
+                "mov qword ptr [rsp], 42",
+                "mov {out}, qword ptr [rsp]",
+                "add rsp, {n}",
+                n = in(reg) n,
+                out = out(reg) out,
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!(
+                "sub sp, sp, {n}",
+                "mov {tmp}, #42",
+                "str {tmp}, [sp]",
+                "ldr {out}, [sp]",
+                "add sp, sp, {n}",
+                n = in(reg) n,
+                tmp = out(reg) _,
+                out = out(reg) out,
+            );
+        }
+        out
+    }
+
+    let (tx, rx) = go_lib::chan::chan::<u64>(1);
+    go!(move || {
+        // 512 KiB in one unprobed jump — 8–32× the initial commit.
+        tx.send(unprobed_frame_touch(512 * 1024));
+    });
+    assert_eq!(rx.recv(), Some(42));
+}
