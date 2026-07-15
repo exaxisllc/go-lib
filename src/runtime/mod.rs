@@ -8,7 +8,7 @@
 //!
 //! | New module / symbol | Purpose |
 //! |----|-----|
-//! | `stack` — `newstack`, `copystack`, `sigsegv_handler` | Dynamic goroutine stack growth (Step 3) |
+//! | `stack` — `newstack`, `stack_grow_in_place`, `sigsegv_handler` | Dynamic goroutine stack growth (Step 3; in-place reservation commit) |
 //! | `m` — `pthread_id`, `setup_sigaltstack` | Per-M thread ID + 64 KiB alternate signal stack (Step 4) |
 //! | `sched` — `async_preempt2`, `sigurg_handler`, `preempt_m_windows` | Non-cooperative goroutine preemption (SIGURG on Unix; SuspendThread+SetThreadContext on Windows) (Step 4) |
 //! | `asm_amd64`/`asm_arm64` — `async_preempt_trampoline` | Save/restore all registers around the preemption yield (Step 4) |
@@ -22,7 +22,7 @@
 //! | `g` — `casgstatus`, `castogscanstatus`, `casfrom_gscanstatus`, `readgstatus` | Centralised atomic G state-transition helpers (mirrors Go's `casgstatus`) |
 //! | `g` — `scan_stack` | GSCAN freeze/unfreeze scaffolding for a future GC stack scanner |
 //! | `syscall` — `entersyscall`/`exitsyscall` | G transitions to/from `GSYSCALL` state |
-//! | `stack` — `copystack` | G transitions through `GCOPYSTACK` during stack-copy |
+//! | `stack` — `GCOPYSTACK` | Retired: in-place growth never half-copies a stack (constant kept for Go state-machine parity) |
 //! | `sched` — `preemptm` | G transitions through `GPREEMPTED` (Go 1.14+ async-preempt protocol) |
 //! | `park` — `goready` | Accepts `GPREEMPTED` as well as `GWAITING` when readying a G |
 //! | `asm_amd64`/`asm_arm64` — `systemstack`, `systemstack_call` | Runs a closure on the M's g0 stack via a naked RSP/SP switch |

@@ -48,18 +48,20 @@
 //! ## v0.3.1 — new in this release
 //!
 //! - **G state machine**: `casgstatus` centralises all goroutine status
-//!   transitions.  `GSYSCALL`, `GCOPYSTACK`, `GPREEMPTED`, and `GSCAN` are
-//!   now wired into `entersyscall`/`exitsyscall`, `copystack`, and `preemptm`
-//!   respectively, matching Go 1.14+ semantics.
+//!   transitions.  `GSYSCALL`, `GPREEMPTED`, and `GSCAN` are now wired into
+//!   `entersyscall`/`exitsyscall` and `preemptm` respectively, matching
+//!   Go 1.14+ semantics.  (`GCOPYSTACK` is retired: stack growth is in-place
+//!   and never leaves the stack in a half-copied state.)
 //! - **`systemstack`**: runs a closure on the M's g0 (system) stack via a
 //!   naked-assembly RSP/SP switch.  Implemented for both AMD64 (SysV + Windows
 //!   x64) and AArch64 (AAPCS64).
 //!
 //! ## v0.2.0 — new in this release
 //!
-//! - **Dynamic stack growth** (Step 3): goroutines start with a 64 KiB stack
-//!   and grow automatically up to 1 GiB via SIGSEGV guard-page detection and
-//!   `copystack` (conservative pointer adjustment).
+//! - **Dynamic stack growth** (Step 3): each goroutine stack is a large
+//!   virtual-address reservation with a small committed top; SIGSEGV/SIGBUS
+//!   fault detection commits more pages **in place** (no relocation, no
+//!   pointer adjustment) as the stack deepens.
 //! - **Async preemption** (Step 4): sysmon sends `SIGURG` to the M thread whose
 //!   goroutine has run > 10 ms.  The signal handler redirects execution to an
 //!   assembly trampoline that saves all registers, calls `async_preempt2`, and
@@ -294,18 +296,19 @@ pub fn __spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// Spawn a goroutine with an explicit initial stack size in bytes.
 ///
-/// Like [`go!`], but the goroutine starts on a stack of at least
-/// `stack_bytes` (clamped to the default size … 1 GiB, rounded up to a
-/// power of two), so it will not need reactive stack growth for call chains
-/// that fit within it.
+/// Like [`go!`], but the goroutine starts with at least `stack_bytes` of
+/// **committed** stack (clamped to the default size … half the per-stack
+/// reservation — 8 MiB by default, raise with `GOLIB_STACK_RESERVE` —
+/// rounded up to a power of two), so it will not take reactive growth
+/// faults for call chains that fit within it.
 ///
-/// Use this for goroutines that run **deep, park-free call chains** — most
-/// notably TLS handshakes through crypto libraries whose hand-written
-/// assembly allocates multi-page frames without stack probes.  Such frames
-/// can jump past the guard page in a single `sub rsp, N`, which the
-/// signal-based growth handler cannot recover (see the stack-growth notes in
-/// the runtime).  Starting on a sufficiently large stack avoids growth
-/// entirely.
+/// This is a latency hint, not a correctness requirement.  Stack growth is
+/// in-place (pages are committed inside a large per-goroutine reservation),
+/// so even deep, park-free call chains — TLS handshakes through crypto
+/// libraries whose hand-written assembly allocates multi-page frames without
+/// stack probes — recover through ordinary reactive growth on a
+/// default-sized stack.  Pre-sizing merely skips the handful of growth
+/// faults for goroutines known to run deep immediately.
 ///
 /// Must be called from within a running goroutine (i.e. under the
 /// [`macro@main`] entry point).

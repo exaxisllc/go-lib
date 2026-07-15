@@ -2,53 +2,75 @@
 //! Goroutine stack allocator and growth machinery — ported from
 //! `runtime/stack.go`, `runtime/signal_unix.go`.
 //!
-//! ## v0.2.0 — dynamic stack growth
+//! ## Reservation-based in-place growth
 //!
-//! Each goroutine starts with a 32 KiB stack in release builds, sized to
-//! accommodate Rust's panic + libunwind unwind path without needing a
-//! reactive grow mid-unwind (which would invalidate libunwind's saved
-//! register snapshot).  Debug builds use 16 KiB on Linux and 64 KiB on
-//! macOS / Windows to absorb the wider non-optimised frames produced by
-//! debug codegen — see [`GOROUTINE_STACK_BYTES`] for the full table and
-//! [`STACK_MIN`] for the absolute floor.  The guard page (`PROT_NONE`)
-//! immediately below `stack.lo` turns overflows into a `SIGSEGV`
-//! (Linux/Windows) or `SIGBUS` (macOS) that the runtime intercepts and
-//! recovers from by growing the stack.
+//! Every stack is a large virtual-address **reservation** (default 16 MiB,
+//! see [`stack_reserve_bytes`]) of which only the top portion is committed
+//! (readable/writable).  Each goroutine starts with a 32 KiB commit in
+//! release builds, sized to accommodate Rust's panic + libunwind unwind path
+//! without needing a reactive grow mid-unwind.  Debug builds commit 16 KiB
+//! on Linux and 64 KiB on macOS / Windows to absorb the wider non-optimised
+//! frames produced by debug codegen — see [`GOROUTINE_STACK_BYTES`] for the
+//! full table.  Everything below `stack.lo` is `PROT_NONE`; a write there
+//! raises `SIGSEGV` (Linux) or `SIGBUS` (macOS) which the runtime intercepts
+//! and recovers from by committing more pages **in place**:
 //!
-//! When the guard page is touched:
-//! 1. `sigsegv_handler` identifies the fault as a goroutine stack overflow.
-//! 2. It calls `grow_goroutine_stack_from_signal` which:
-//!    a. Allocates a new stack double the current size (capped at 1 GiB).
-//!    b. Copies the live portion of the old stack to the new one.
-//!    c. Adjusts pointer-sized words in the new stack (conservative scan: full
-//!    range `[old_guard_lo, old_hi)` for RSP/RBP; guard-page-only range
-//!    `[old_guard_lo, old_lo)` for all other GPRs to avoid false-positive
-//!    adjustment of heap pointers that coincide with the old stack range).
-//!    d. Updates `G.stack`, `G.stackguard0`, and SP in `ucontext_t` (OS retries the instruction).
-//! 3. The SIGSEGV handler returns; the OS restores the updated register state;
-//!    the faulting instruction is re-executed and now succeeds.
+//! 1. `sigsegv_handler`/`sigbus_handler` identify the fault as landing in the
+//!    current goroutine's reservation, anywhere in `[base + page, stack.lo)`.
+//! 2. `try_grow_stack_from_signal` calls `newstack`, which `mprotect`s pages
+//!    from the fault address (plus headroom, doubling from the current commit)
+//!    up to the old `stack.lo`, then lowers `G.stack.lo` / `G.stackguard0`.
+//! 3. The handler returns; the OS retries the faulting instruction, which now
+//!    lands on committed memory.  **No bytes move and no pointer changes** —
+//!    `stack.hi` is fixed for the life of the reservation.
+//!
+//! Because growth is in-place, the two historical failure modes of the
+//! relocating (`copystack`) design are gone by construction:
+//!
+//! * **Unprobed multi-page frames** (ring's hand-written `sub rsp, N` without
+//!   stack probes, `getaddrinfo`'s resolver frames, libunwind's
+//!   `unw_getcontext`): the first write may land far below the old `lo`, but
+//!   as long as it is inside the reservation it is a recoverable growth
+//!   fault — there is no single guard page to "skip over".
+//! * **Stale stack pointers after relocation**: registers, saved frames, and
+//!   heap-held references into the stack (e.g. a `&mut Vec<u8>` threaded down
+//!   a callee chain) all stay valid because addresses never change.  The
+//!   two-range conservative register adjustment (PR #22/#23) and the
+//!   `copystack` word scan are deleted, not merely tuned.
+//!
+//! The sole context mutation left in the signal path is the AArch64
+//! pre-indexed-store SP-writeback correction (see [`sp_predecrement_at_pc`]).
 //!
 //! ## Layout of each allocation
 //!
 //! ```text
 //! base ──► ┌──────────────────────────────┐
-//!          │  guard page  (PROT_NONE)     │  1 × page_size
-//!          ├──────────────────────────────┤ ◄── Stack.lo
-//!          │                              │
-//!          │  execution stack             │  SP starts at hi, grows ↓
-//!          │                              │
-//!          └──────────────────────────────┘ ◄── Stack.hi
+//!          │  hard guard page (PROT_NONE, │  1 × page_size — never committed;
+//!          │  never committed)            │  fault here = genuine overflow
+//!          ├──────────────────────────────┤
+//!          │  uncommitted reserve         │  PROT_NONE; fault here = grow
+//!          │  (grows the stack in place)  │  in place by committing pages
+//!          ├──────────────────────────────┤ ◄── Stack.lo (moves ↓ on growth)
+//!          │  committed execution stack   │  SP starts at hi, grows ↓
+//!          └──────────────────────────────┘ ◄── Stack.hi (fixed) = base + reserve
 //! ```
 //!
-//! ## copystack — conservative pointer adjustment
+//! `Stack { lo, hi }` needs no extra field: the reservation size is a
+//! process-wide constant, so `base = hi − stack_reserve_bytes()` always.
+//! This keeps the `#[repr(C)]` G layout (Windows asm reads `stack.lo/hi` at
+//! offsets 0/8) untouched.
 //!
-//! Without GC stack maps we scan every pointer-sized word in the live stack
-//! region and adjust those that fall within `[old_guard_lo, old_hi)` (the
-//! usable old stack plus its guard page).  Return addresses are in the code
-//! segment (a completely different address range) and are never mistakenly
-//! adjusted.  Integer values that coincidentally equal a stack address are
-//! a theoretical false positive but vanishingly rare for the narrow
-//! 2–1024 KiB windows used here.
+//! ## Cost model
+//!
+//! Virtual address space is the only per-goroutine cost of the reservation:
+//! PROT_NONE pages consume no RSS, no commit charge (Linux `MAP_NORESERVE`;
+//! Windows `MEM_RESERVE`), and no page-table memory until touched.  Each
+//! stack is exactly two VM regions (committed RW top + PROT_NONE remainder) —
+//! the same count as the previous guard-page design, which matters on macOS
+//! (~65,536 VM regions per process; see the `many_goroutines` notes).
+//! Committed (RSS-consuming) memory is unchanged: 32 KiB initial per
+//! goroutine in release builds, growing only on demand and returned to the
+//! size-classed stack pool exactly as before.
 
 // Mutex guards the SIGSEGV handler's static (Unix) and the stack pool buckets
 // (all platforms).
@@ -63,7 +85,7 @@ use libc::{MAP_ANON, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
 // current_g is only needed by the SIGSEGV handler (Unix-only).
 #[cfg(not(windows))]
 use super::g::current_g;
-use super::g::{casgstatus, readgstatus, Stack, GCOPYSTACK, STACK_GUARD, G};
+use super::g::{Stack, STACK_GUARD, G};
 
 // ---------------------------------------------------------------------------
 // Windows: Win32 virtual-memory API (no libc wrappers available)
@@ -113,8 +135,71 @@ mod win32 {
 #[allow(dead_code)] // reserved for future stack-shrink logic; doc-referenced.
 pub(crate) const STACK_MIN: usize = 2 * 1024;
 
-/// Maximum goroutine stack size (bytes). 1 GiB matches Go's `maxstacksize`.
+/// Absolute ceiling on the per-stack reservation (bytes). 1 GiB matches Go's
+/// `maxstacksize`.  The *effective* maximum usable stack is
+/// [`stack_commit_max`] — the reservation minus its hard guard page.
 pub(crate) const STACK_MAX: usize = 1024 * 1024 * 1024;
+
+/// Default per-stack virtual-address reservation: 16 MiB.
+///
+/// Twice the classic 8 MiB pthread main-stack default, so any call chain
+/// that would survive on an OS thread also survives on a goroutine.  Purely
+/// virtual: PROT_NONE reserve costs no RSS, no commit charge, and no page
+/// tables.  At 75 000 concurrent goroutines this reserves 1.2 TiB of address
+/// space — trivial against the 128 TiB user VA on 64-bit Linux/macOS/Windows.
+const STACK_RESERVE_DEFAULT: usize = 16 * 1024 * 1024;
+
+/// Floor for the reservation: must leave room for the largest pooled class
+/// (2 MiB), the g0 stack (512 KiB), and at least one doubling of each.
+const STACK_RESERVE_MIN: usize = 4 * 1024 * 1024;
+
+/// Per-stack reservation size in bytes — process-wide constant, read once.
+///
+/// Tunable via `GOLIB_STACK_RESERVE` (bytes; rounded up to a power of two and
+/// clamped to `[4 MiB, 1 GiB]`).  Being uniform is load-bearing: it lets the
+/// runtime derive a reservation's base as `hi − stack_reserve_bytes()` from a
+/// bare `Stack { lo, hi }`, so the ABI-frozen `G` layout (Windows asm reads
+/// `stack.lo/hi` at offsets 0/8) needs no extra field and the size-classed
+/// stack pool keys stay (committed-size → bucket) exactly as before.
+///
+/// Also called from the signal path ([`try_grow_stack_from_signal`]), where
+/// it is only ever a relaxed load: [`install_sigsegv_handler`] and every
+/// allocation initialise it long before any goroutine can fault.
+pub(crate) fn stack_reserve_bytes() -> usize {
+    static RESERVE: OnceLock<usize> = OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        match std::env::var("GOLIB_STACK_RESERVE") {
+            Ok(s) => match s.trim().parse::<usize>() {
+                Ok(n) => n
+                    .next_power_of_two()
+                    .clamp(STACK_RESERVE_MIN, STACK_MAX),
+                Err(_) => STACK_RESERVE_DEFAULT,
+            },
+            Err(_) => STACK_RESERVE_DEFAULT,
+        }
+    })
+}
+
+/// Largest usable (committed) stack: the reservation minus the one-page hard
+/// guard at its base, which is never committed.  A goroutine that grows past
+/// this faults on the hard guard and aborts with a stack-overflow report.
+pub(crate) fn stack_commit_max() -> usize {
+    stack_reserve_bytes() - page_size()
+}
+
+/// Largest *initial* commit accepted by [`stack_alloc_size`]: half the
+/// reservation, so the size stays a power of two (pool-classable) and at
+/// least one in-place doubling remains possible.
+pub(crate) fn stack_alloc_max() -> usize {
+    stack_reserve_bytes() / 2
+}
+
+/// Extra pages committed below the faulting address during reactive growth,
+/// so the retried call chain has room for the frames it is about to push
+/// without immediately faulting again.  Any deeper fault is itself
+/// recoverable; this only trims the number of round-trips.
+#[cfg(not(windows))]
+const GROW_HEADROOM: usize = 32 * 1024;
 
 /// Initial stack size for every new goroutine.
 ///
@@ -135,43 +220,37 @@ pub(crate) const STACK_MAX: usize = 1024 * 1024 * 1024;
 /// Go's compiler emits per-function `morestack` checks that detect imminent
 /// stack exhaustion and call into the runtime to grow the stack BEFORE any
 /// frame is committed.  Without that compiler support, we rely on hardware
-/// guard pages: one PROT_NONE page below the usable stack.  Any write into
-/// the guard page traps, our SIGSEGV/SIGBUS handler grows the stack, and
-/// the OS retries the faulting instruction.
+/// faults: everything below the committed region (`stack.lo`) is PROT_NONE
+/// reservation.  Any access there traps, our SIGSEGV/SIGBUS handler commits
+/// pages in place, and the OS retries the faulting instruction.
 ///
-/// This works for ordinary functions whose prologues allocate at most one
-/// page of frame at a time.  It does **not** work for functions whose
-/// prologue `sub rsp, N` jumps past the entire guard page in one instruction
-/// — the first memory write then lands in unmapped territory below the
-/// guard, and the signal handler cannot safely recover (a register holding
-/// the overshot address cannot be adjusted without risking heap-pointer
-/// false positives; libunwind has already captured a register snapshot
-/// pointing into the pre-grow stack that gets invalidated by relocation).
-///
-/// Rust's panic path on macOS x86-64 hits this case:
-/// `_Unwind_RaiseException` alone allocates a ~3 KiB frame, and
-/// `unw_getcontext` allocates another ~8 KiB.  Combined with the few KiB of
-/// frames already on the stack at panic time, the deepest point of the
-/// unwind needs roughly 16 KiB of contiguous stack.  Allocating 32 KiB up
-/// front gives libunwind enough headroom that its prologue allocations stay
-/// within the usable region and the existing guard-page-based growth
-/// machinery handles the rest reactively.
+/// Since growth became in-place (reservation-based), even functions whose
+/// prologue `sub rsp, N` jumps multiple pages in one instruction recover
+/// fine — the fault lands inside the reservation and pages are committed
+/// down to it.  The remaining reasons not to start at 2 KiB are latency and
+/// unwind safety, not recoverability: Rust's panic path on macOS x86-64
+/// (`_Unwind_RaiseException` ~3 KiB + `unw_getcontext` ~8 KiB) needs roughly
+/// 16 KiB at the deepest point of an unwind, and growing reactively
+/// mid-unwind would take a fault per goroutine per panic.  32 KiB up front
+/// keeps the common case fault-free, and — unlike the reservation — this is
+/// real committed memory, so it stays as small as the workload allows.
 ///
 /// ## Per-goroutine memory (release builds)
 ///
 /// ```text
-/// Platform         Stack   OS guard   G struct   Total
-/// ───────────────  ──────  ─────────  ────────── ──────────
-/// Linux / Win x86  32 KiB   4 KiB      128 B      ~36 KiB
-/// macOS x86-64     32 KiB   4 KiB      128 B      ~36 KiB
-/// macOS AArch64    32 KiB  16 KiB      128 B      ~48 KiB
+/// Platform         Committed   Reservation (virtual)   G struct   RSS total
+/// ───────────────  ──────────  ──────────────────────  ────────── ──────────
+/// Linux / Win x86  32 KiB      16 MiB                   128 B      ~32 KiB
+/// macOS x86-64     32 KiB      16 MiB                   128 B      ~32 KiB
+/// macOS AArch64    32 KiB      16 MiB                   128 B      ~32 KiB
 /// ```
 ///
 /// This is significantly more than Go's ~6 KiB per goroutine.  The trade-off
 /// is dynamic-growth coverage: Go's compiler-emitted `morestack` prologue
-/// makes 2 KiB starts safe, but we lack that mechanism and so must allocate
-/// enough up front to survive the deepest single-frame allocation we will
-/// encounter (panic unwinding).
+/// makes 2 KiB starts safe, but we lack that mechanism and so must commit
+/// enough up front to keep panic unwinding and ordinary call chains off the
+/// fault path.  The 16 MiB reservation is pure virtual address space
+/// (no RSS, no commit charge — see the module notes).
 // macOS and Windows debug builds use 64 KiB — enough for the wider
 // non-optimised frames produced by debug codegen, including the AArch64
 // 16 KiB page-size constraint on macOS.
@@ -227,62 +306,68 @@ pub(crate) fn page_size() -> usize {
 // Allocation
 // ---------------------------------------------------------------------------
 
-/// Allocate a goroutine stack of exactly `size` usable bytes (+ 1 guard page).
+/// Allocate a goroutine stack: a [`stack_reserve_bytes`]-sized PROT_NONE
+/// reservation with the top `size` bytes committed (readable/writable).
 ///
-/// Returns a [`Stack`] describing the usable region `[lo, hi)`.
+/// Returns a [`Stack`] describing the committed region `[lo, hi)`; `hi` is
+/// the top of the reservation and never moves.  Growth commits pages below
+/// `lo` in place (see [`newstack`] / [`stack_grow_in_place`]).
 ///
 /// # Errors
 /// Returns a static error string on allocation failure.
 pub(crate) unsafe fn stack_alloc_size(size: usize) -> Result<Stack, &'static str> {
-    debug_assert!(size.is_power_of_two() || size == STACK_MAX,
+    let reserve = stack_reserve_bytes();
+    debug_assert!(size.is_power_of_two(),
         "stack_alloc_size: size must be a power of two");
-    let ps    = page_size();
-    let total = size + ps; // guard page + usable stack
+    debug_assert!(size <= stack_alloc_max(),
+        "stack_alloc_size: initial commit must leave in-place growth room");
+    debug_assert!(size % page_size() == 0,
+        "stack_alloc_size: size must be page-aligned");
 
     #[cfg(not(windows))]
     {
+        // Linux: MAP_NORESERVE keeps the PROT_NONE reserve out of the commit
+        // accounting even under strict overcommit.  macOS has no equivalent
+        // flag; PROT_NONE anonymous memory is free there regardless.
+        #[cfg(target_os = "linux")]
+        let flags = MAP_ANON | MAP_PRIVATE | libc::MAP_NORESERVE;
+        #[cfg(not(target_os = "linux"))]
+        let flags = MAP_ANON | MAP_PRIVATE;
+
         let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total,
-                PROT_READ | PROT_WRITE,
-                MAP_ANON | MAP_PRIVATE,
-                -1,
-                0,
-            )
+            libc::mmap(std::ptr::null_mut(), reserve, PROT_NONE, flags, -1, 0)
         };
         if base == MAP_FAILED {
-            return Err("stack_alloc_size: mmap failed");
-        }
-        if unsafe { libc::mprotect(base, ps, PROT_NONE) } != 0 {
-            unsafe { libc::munmap(base, total) };
-            return Err("stack_alloc_size: mprotect guard page failed");
+            return Err("stack_alloc_size: mmap reservation failed");
         }
         let base_addr = base as usize;
-        Ok(Stack { lo: base_addr + ps, hi: base_addr + total })
+        let lo = base_addr + reserve - size;
+        if unsafe { libc::mprotect(lo as *mut libc::c_void, size, PROT_READ | PROT_WRITE) } != 0 {
+            unsafe { libc::munmap(base, reserve) };
+            return Err("stack_alloc_size: mprotect commit failed");
+        }
+        Ok(Stack { lo, hi: base_addr + reserve })
     }
 
     #[cfg(windows)]
     {
         use win32::*;
         let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                total,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
+            VirtualAlloc(std::ptr::null_mut(), reserve, MEM_RESERVE, PAGE_NOACCESS)
         };
         if base.is_null() {
-            return Err("stack_alloc_size: VirtualAlloc failed");
-        }
-        let mut old_protect: u32 = 0;
-        if unsafe { VirtualProtect(base, ps, PAGE_NOACCESS, &mut old_protect) } == 0 {
-            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
-            return Err("stack_alloc_size: VirtualProtect guard page failed");
+            return Err("stack_alloc_size: VirtualAlloc reserve failed");
         }
         let base_addr = base as usize;
-        Ok(Stack { lo: base_addr + ps, hi: base_addr + total })
+        let lo = base_addr + reserve - size;
+        let committed = unsafe {
+            VirtualAlloc(lo as *mut u8, size, MEM_COMMIT, PAGE_READWRITE)
+        };
+        if committed.is_null() {
+            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+            return Err("stack_alloc_size: VirtualAlloc commit failed");
+        }
+        Ok(Stack { lo, hi: base_addr + reserve })
     }
 }
 
@@ -308,19 +393,19 @@ pub(crate) unsafe fn g0_stack_alloc() -> Result<Stack, &'static str> {
 // Deallocation
 // ---------------------------------------------------------------------------
 
-/// Free a goroutine stack previously returned by `stack_alloc_size`.
+/// Free a goroutine stack previously returned by `stack_alloc_size`,
+/// releasing the entire reservation (`hi − stack_reserve_bytes()` up to `hi`).
 ///
 /// # Safety
 /// `stack` must have been returned by `stack_alloc_size` and must not have
 /// been freed before.
 pub(crate) unsafe fn stack_free(stack: &Stack) {
-    let ps   = page_size();
-    let base = (stack.lo - ps) as *mut u8;
+    let reserve = stack_reserve_bytes();
+    let base    = (stack.hi - reserve) as *mut u8;
 
     #[cfg(not(windows))]
     {
-        let total = (stack.hi - stack.lo) + ps;
-        unsafe { libc::munmap(base as *mut libc::c_void, total) };
+        unsafe { libc::munmap(base as *mut libc::c_void, reserve) };
     }
 
     #[cfg(windows)]
@@ -341,19 +426,18 @@ pub(crate) unsafe fn stack_free(stack: &Stack) {
 // `munmap` syscall pair every time.  It exists to **bound RSS and syscall
 // churn** under bursty goroutine workloads.
 //
-// ## Async-signal-safety — why the signal path does NOT use the pool
+// ## Async-signal-safety — the signal path never touches the pool
 //
 // The reactive growth path (`sigsegv_handler` → `try_grow_stack_from_signal`
 // → `newstack`) runs in an async-signal context and therefore CANNOT take the
 // pool's `Mutex` — a fault that interrupts a thread already holding a bucket
-// lock would deadlock that thread against itself.  `newstack` keeps calling
-// the raw `stack_alloc_size` / `stack_free` primitives (effectively `mmap` /
-// `munmap`, which are safe enough in that context, exactly as before).  Only
-// the **non-signal** callers — fresh goroutine creation, g0 allocation, the
-// proactive `grow_stack_if_needed` checkpoint (runs on g0), M teardown, and
-// the gFree stack handoff — route through the pool.  The two sets of callers
-// mix freely: every stack is a uniform `mmap(size + guard_page)` region
-// regardless of which path created or freed it.
+// lock would deadlock that thread against itself.  With in-place growth this
+// is moot: the signal path performs a single `mprotect` commit inside the
+// goroutine's existing reservation and never allocates or frees a mapping at
+// all.  The pool serves only the **non-signal** callers — fresh goroutine
+// creation, g0 allocation, M teardown, and the gFree stack handoff.  Every
+// stack is a uniform reservation (`stack_reserve_bytes()` total, committed
+// top) regardless of which path created, grew, or freed it.
 //
 // Each pooled bucket is wrapped in `m_lock()` like the other scheduler-internal
 // mutexes so an async-preemption SIGURG cannot migrate the thread mid-`MutexGuard`.
@@ -374,8 +458,11 @@ const MAX_POOLED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Per-class free lists of base addresses (`Stack.lo`).  Indexed by
 /// `exponent − POOL_MIN_CLASS`.  Addresses are stored as `usize` because
-/// `*mut` is not `Send`; the guard page below each `lo` stays `PROT_NONE`
-/// throughout, so a pooled entry is reusable as-is with no re-`mprotect`.
+/// `*mut` is not `Send`; each entry keeps its whole reservation (committed
+/// region `[lo, lo + class_size)` RW, everything below `lo` `PROT_NONE`), so
+/// a pooled entry is reusable as-is with no re-`mprotect`.  The full `Stack`
+/// is reconstructed as `{ lo, hi: lo + class_size }` — `hi` is by
+/// construction the reservation top.
 static STACK_POOL: [Mutex<Vec<usize>>; NUM_POOL_CLASSES] =
     [const { Mutex::new(Vec::new()) }; NUM_POOL_CLASSES];
 
@@ -447,8 +534,11 @@ pub(crate) unsafe fn stack_pool_alloc(size: usize) -> Result<Stack, &'static str
 /// Return a stack to the pool for reuse, or unmap it if its size is outside the
 /// pooled range or the pool is already at [`MAX_POOLED_BYTES`].
 ///
-/// The pooled entry retains its guard page (`PROT_NONE`) intact; only the base
-/// address is recorded.
+/// The pooled entry retains its whole reservation (committed top + `PROT_NONE`
+/// remainder) intact; only the committed-region base address is recorded.
+/// Grown stacks keep their grown commit — their RSS is what the
+/// [`MAX_POOLED_BYTES`] cap bounds.  (Decommitting grown entries back to the
+/// default size on free is a possible future refinement; see the design doc.)
 ///
 /// # Safety
 /// `stack` must have been returned by [`stack_alloc_size`] / [`stack_pool_alloc`]
@@ -471,168 +561,106 @@ pub(crate) unsafe fn stack_pool_free(stack: &Stack) {
 }
 
 // ---------------------------------------------------------------------------
-// Stack growth — newstack / copystack
+// Stack growth — in-place page commit within the reservation
 // ---------------------------------------------------------------------------
 
-/// Double the goroutine's stack (up to STACK_MAX) and resume it.
+/// Commit pages so the goroutine's usable stack becomes `new_size` bytes,
+/// then lower `G.stack.lo` and `G.stackguard0` to match.
 ///
-/// Called from the SIGSEGV handler when a guard page fault is detected.
-/// On return the goroutine's stack fields are updated; the caller must also
-/// update the interrupted `RSP/SP` in the platform `ucontext_t`.
+/// In-place: `stack.hi` never moves, no bytes are copied, and no pointer —
+/// in a register, on the stack, or on the heap — changes value.  This is the
+/// single primitive behind both reactive (signal-time) and proactive
+/// (scheduler-checkpoint) growth.
 ///
-/// Returns the delta applied to all adjusted pointers.
-///
-/// # Safety
-/// Must be called from a signal handler context; `gp` must be the goroutine
-/// whose guard page was touched.
-///
-/// **Not compiled on Windows** — Windows has no POSIX SIGSEGV mechanism.
-/// Proactive growth via `grow_stack_if_needed` handles Windows instead.
-#[cfg(not(windows))]
-pub(crate) unsafe fn newstack(gp: *mut G) -> isize {
-    let old_stack = Stack {
-        lo: unsafe { (*gp).stack.lo },
-        hi: unsafe { (*gp).stack.hi },
-    };
-    let old_size = old_stack.hi - old_stack.lo;
-
-    if old_size >= STACK_MAX {
-        // Stack already at maximum — this is a genuine overflow.
-        eprintln!("goroutine stack overflow: stack size {old_size} >= STACK_MAX ({STACK_MAX})");
-        unsafe { libc::abort() };
-    }
-
-    let new_size = (old_size * 2).min(STACK_MAX);
-    let new_stack = unsafe {
-        stack_alloc_size(new_size).expect("newstack: failed to allocate new goroutine stack")
-    };
-
-    // Copy live portion and adjust pointers.
-    let delta = unsafe { copystack(gp, &old_stack, &new_stack) };
-
-    // Update G's stack bookkeeping.
-    unsafe {
-        (*gp).stack       = Stack { lo: new_stack.lo, hi: new_stack.hi };
-        (*gp).stackguard0 = new_stack.lo + STACK_GUARD;
-    }
-
-    // Free the old stack.
-    unsafe { stack_free(&old_stack) };
-
-    delta
-}
-
-/// Copy the live portion of a goroutine's stack to a new allocation and
-/// apply a conservative pointer-adjustment scan.
-///
-/// Returns the delta (`new_stack.lo as isize - old_stack.lo as isize`).
-///
-/// # Conservative pointer adjustment
-///
-/// Every pointer-sized word in the copied region that falls within
-/// `[old_lo, old_hi)` is incremented by `delta`.  Words outside that range
-/// (code pointers / heap pointers / integers) are unchanged.
+/// Async-signal-safe: one `mprotect`/`VirtualAlloc` syscall plus two plain
+/// stores into the G.  On failure it aborts via `write(2)` + `abort` — a
+/// commit failure at fault time is unrecoverable anyway (the OS would retry
+/// the faulting instruction against PROT_NONE memory forever).
 ///
 /// # Safety
-/// `old_stack` must be the goroutine's current live stack; `new_stack` must
-/// be freshly allocated with at least the same usable size.
-unsafe fn copystack(gp: *mut G, old_stack: &Stack, new_stack: &Stack) -> isize {
-    // Bracket the copy with GCOPYSTACK so a future GC scanner skips this G
-    // while its stack is in a half-copied state.
-    // GRUNNING → GCOPYSTACK → GRUNNING  (matches Go's casgcopystack protocol).
-    let old_status = unsafe { readgstatus(gp) };
-    unsafe { casgstatus(gp, old_status, GCOPYSTACK) };
+/// `gp` must be a valid G whose stack was allocated by [`stack_alloc_size`];
+/// `new_size` must satisfy `committed < new_size <= stack_commit_max()`.
+/// The caller must be the thread running `gp` (or hold it unscheduled, as
+/// `grow_stack_if_needed` does on g0), so no other thread can observe the
+/// bounds mid-update.
+pub(crate) unsafe fn stack_grow_in_place(gp: *mut G, new_size: usize) {
+    let hi     = unsafe { (*gp).stack.hi };
+    let old_lo = unsafe { (*gp).stack.lo };
+    let new_lo = hi - new_size;
 
-    let old_lo = old_stack.lo;
-    let old_hi = old_stack.hi;
-    let new_lo = new_stack.lo;
-    let new_hi = new_stack.hi;
-    let _old_size = old_hi - old_lo;
-    let new_size = new_hi - new_lo;
-
-    // The live stack occupies the top portion (stacks grow down).
-    // Saved SP tells us how far down the goroutine has grown.
-    // If sched.sp is 0 (goroutine not yet started), treat the whole stack as live.
-    let saved_sp = unsafe { (*gp).sched.sp };
-    let live_start_old = if saved_sp != 0 && saved_sp >= old_lo && saved_sp < old_hi {
-        saved_sp
-    } else {
-        old_lo // treat as fully live for safety
-    };
-
-    // Offset of the live portion from old_hi.
-    let live_bytes = old_hi - live_start_old;
-
-    // Corresponding start in the new stack (preserving relative position from hi).
-    let live_start_new = new_hi - live_bytes;
-
-    // Bounds check: the new stack must be large enough.
+    debug_assert!(new_lo < old_lo, "stack_grow_in_place: must grow");
     debug_assert!(
-        new_size >= live_bytes,
-        "copystack: new stack ({new_size} B) too small for live region ({live_bytes} B)"
+        new_size <= stack_commit_max(),
+        "stack_grow_in_place: commit would overlap the hard guard page"
     );
 
-    // Copy live bytes from old → new.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            live_start_old as *const u8,
-            live_start_new as *mut u8,
-            live_bytes,
+    #[cfg(not(windows))]
+    {
+        if unsafe {
+            libc::mprotect(new_lo as *mut libc::c_void, old_lo - new_lo, PROT_READ | PROT_WRITE)
+        } != 0
+        {
+            // Async-signal-safe failure path: write(2) + abort.
+            let msg = b"[go-lib] stack_grow_in_place: mprotect commit failed\n";
+            unsafe {
+                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+                libc::abort();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use win32::*;
+        let committed = unsafe {
+            VirtualAlloc(new_lo as *mut u8, old_lo - new_lo, MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(
+            !committed.is_null(),
+            "stack_grow_in_place: VirtualAlloc commit failed"
         );
     }
 
-    // Delta is the displacement applied to old-stack pointers to produce
-    // new-stack pointers.  The live region is copied relative to `hi`
-    // (stacks grow downward), so the correct displacement is new_hi − old_hi,
-    // NOT new_lo − old_lo.  Using new_lo − old_lo would be wrong when the two
-    // stacks differ in size (the new stack is larger), which is always the
-    // case during growth.  This matches Go runtime's adjinfo.delta calculation:
-    //   delta = new.hi - old.hi
-    let delta: isize = new_hi as isize - old_hi as isize;
-
-    // Conservative scan: adjust any pointer-sized word in the new live region
-    // that falls within [old_guard_lo, old_hi).
-    //
-    // We extend the lower bound from `old_lo` to `old_lo − page_size` (the
-    // start of the old guard page) so that we also adjust words that hold
-    // addresses the goroutine computed via a large negative offset from the
-    // frame pointer — e.g. `lea rdi, [rbp − 4168]` where the result lands in
-    // the guard page.  Those addresses are passed as arguments to functions
-    // (e.g. `memset`) and must be relocated to the equivalent position in the
-    // new, larger stack.
-    let old_guard_lo = old_lo.saturating_sub(page_size());
-    let mut addr = live_start_new;
-    let word = std::mem::size_of::<usize>();
-    while addr + word <= new_hi {
-        let val = unsafe { *(addr as *const usize) };
-        if val >= old_guard_lo && val < old_hi {
-            unsafe { *(addr as *mut usize) = ((val as isize) + delta) as usize };
-        }
-        addr += word;
-    }
-
-    // Update G's saved registers that point into the old stack.
     unsafe {
-        let sp = (*gp).sched.sp;
-        if sp >= old_lo && sp < old_hi {
-            (*gp).sched.sp = ((sp as isize) + delta) as usize;
-        }
-        let bp = (*gp).sched.bp;
-        if bp >= old_lo && bp < old_hi {
-            (*gp).sched.bp = ((bp as isize) + delta) as usize;
-        }
-        // gopark_commit's unlock argument may point into the goroutine's own
-        // stack (e.g. a select unlock descriptor); relocate it like sp/bp.
-        let pua = (*gp).park_unlock_arg as usize;
-        if pua >= old_lo && pua < old_hi {
-            (*gp).park_unlock_arg = ((pua as isize) + delta) as *mut u8;
-        }
+        (*gp).stack.lo    = new_lo;
+        (*gp).stackguard0 = new_lo + STACK_GUARD;
     }
+}
 
-    // Restore the original status: GCOPYSTACK → old_status.
-    unsafe { casgstatus(gp, GCOPYSTACK, old_status) };
+/// Grow the goroutine's stack in place so the faulting access at
+/// `fault_addr` (plus [`GROW_HEADROOM`]) lands on committed memory.
+///
+/// Called from the SIGSEGV/SIGBUS handler when a fault is detected inside
+/// the current goroutine's uncommitted reserve.  The commit size doubles
+/// from the current committed size (Go's growth policy) until it covers the
+/// fault, capped at [`stack_commit_max`] — the cap still covers the fault
+/// because the caller has already rejected hard-guard faults.
+///
+/// Unlike the historical relocating `newstack`, this performs **no copy and
+/// no register adjustment**: the caller does not need to patch any GPR in
+/// the `ucontext_t` (the AArch64 SP-writeback correction is the sole
+/// exception, and it is an instruction-semantics fix, not a relocation fix).
+///
+/// # Safety
+/// Must be called from the signal handler on the thread running `gp`;
+/// `fault_addr` must lie in `[reservation base + page, stack.lo)`.
+///
+/// **Not compiled on Windows** — Windows has no POSIX signal mechanism.
+/// Proactive growth via `grow_stack_if_needed` handles Windows instead.
+#[cfg(not(windows))]
+pub(crate) unsafe fn newstack(gp: *mut G, fault_addr: usize) {
+    let hi        = unsafe { (*gp).stack.hi };
+    let committed = hi - unsafe { (*gp).stack.lo };
+    let needed    = hi - fault_addr + GROW_HEADROOM;
 
-    delta
+    let max_usable = stack_commit_max();
+    let mut new_size = committed;
+    while new_size < needed && new_size < max_usable {
+        new_size *= 2;
+    }
+    let new_size = new_size.min(max_usable);
+
+    unsafe { stack_grow_in_place(gp, new_size) };
 }
 
 // ---------------------------------------------------------------------------
@@ -668,45 +696,45 @@ pub(crate) unsafe fn install_sigsegv_handler() {
     *PREV_SIGSEGV.lock().unwrap() = Some(old);
 }
 
-/// Shared guard-page fault handler — called from both SIGSEGV and SIGBUS handlers.
+/// Shared stack-fault handler — called from both SIGSEGV and SIGBUS handlers.
 ///
-/// On Linux, `mprotect(PROT_NONE)` guard-page faults raise `SIGSEGV`.
-/// On macOS, the same access raises `SIGBUS` (permission violation on a mapped
-/// page) rather than `SIGSEGV` (unmapped address).  Both signals use this
-/// identical detection-and-growth path.
+/// On Linux, faults on PROT_NONE pages raise `SIGSEGV`.  On macOS, the same
+/// access raises `SIGBUS` (permission violation on a mapped page) rather than
+/// `SIGSEGV` (unmapped address).  Both signals use this identical
+/// detection-and-growth path.
 ///
-/// ## Why we zero `gp.sched.sp` before copying
+/// ## Detection — the whole reservation is the guard
 ///
-/// `gp.sched.sp` holds the SP that was saved at the goroutine's last
-/// scheduling point (the most recent `mcall` or `gopark`).  While the goroutine
-/// is *running*, any frames pushed since that point are below the saved SP and
-/// are not reflected in `gp.sched.sp`.  `copystack` uses `gp.sched.sp` as the
-/// start of the live region; if it is stale, only the top few bytes of the
-/// stack would be copied and the actual live frames would be lost.
+/// Any fault in `[reservation base + hard guard page, stack.lo)` of the
+/// *current* goroutine's reservation is stack growth, no matter how far below
+/// `stack.lo` it lands.  This is what makes unprobed multi-page frames
+/// recoverable: ring's `sub rsp, N` (no stack probes) may put its first write
+/// hundreds of KiB below the committed region, but the write still lands
+/// inside the reservation and is answered by committing pages down to it.
+/// The historical single-guard-page design could not recover from that case
+/// (the fault fell below the guard and was indistinguishable from a wild
+/// pointer).
 ///
-/// Setting `gp.sched.sp = 0` before calling `newstack` triggers `copystack`'s
-/// "treat entire stack as live" fallback (`saved_sp == 0` → `live_start =
-/// stack.lo`), which is always correct: copying a few extra dead bytes is safe,
-/// but missing live frames is not.
+/// The widened window trades a little fault-classification fidelity for that
+/// coverage: a genuinely wild pointer that happens to land in the current
+/// goroutine's own uncommitted reserve is now silently treated as growth
+/// instead of crashing.  Wild pointers into *another* goroutine's
+/// reservation, unmapped memory, or the hard guard page still fault loudly.
 ///
-/// ## Why we adjust all general-purpose registers
+/// ## No register adjustment
 ///
-/// A function that overflows the guard page may compute a stack address via a
-/// large negative offset from its frame pointer and pass that address to a
-/// library call (e.g. `lea rdi, [rbp−4168]; call memset`) before allocating
-/// the frame with `sub rsp, 4168`.  When `memset` faults at the destination
-/// address, RDI holds a value in the **guard page** (below `old_lo`).
-/// Updating only RSP/RBP leaves RDI pointing to the freed guard page; the
-/// retry faults again as SIGSEGV on the now-unmapped page.
+/// Growth is in place — no relocation, hence no `delta`, hence no register
+/// or stack-word adjustment and none of the heap-pointer false-positive
+/// hazards that plagued the relocating design (PR #22/#23).  The single
+/// context mutation is the AArch64 pre-indexed-store SP-writeback correction
+/// (see [`sp_predecrement_at_pc`]), which fixes instruction-retry semantics,
+/// not relocation.
 ///
-/// `update_sp_in_context` therefore adjusts **all** general-purpose registers
-/// whose values fall in `[old_lo − page_size, old_hi)` — the usable old stack
-/// plus the guard page — by `delta`, relocating every potentially stale stack
-/// reference to the equivalent location in the new, larger stack.
-///
-/// Returns `true` if the fault was a goroutine stack overflow and has been
-/// handled (caller should return from the signal handler); `false` if the fault
-/// is unrelated to a guard page and the caller should chain to its normal path.
+/// Returns `true` if the fault was goroutine stack growth and has been
+/// handled (caller should return from the signal handler); `false` if the
+/// fault is unrelated and the caller should chain to its normal path.
+/// A fault on the hard guard page — the goroutine consumed the entire
+/// reservation — prints a stack-overflow report and aborts.
 #[cfg(not(windows))]
 pub(crate) unsafe fn try_grow_stack_from_signal(
     fault_addr: usize,
@@ -717,24 +745,37 @@ pub(crate) unsafe fn try_grow_stack_from_signal(
 
     let stack_lo = unsafe { (*gp).stack.lo };
     let stack_hi = unsafe { (*gp).stack.hi };
-    let guard_lo = stack_lo - page_size();
-    let guard_hi = stack_lo;
+    let base     = stack_hi - stack_reserve_bytes();
 
-    if fault_addr < guard_lo || fault_addr >= guard_hi {
-        return false; // not a goroutine stack overflow
+    if fault_addr < base || fault_addr >= stack_lo {
+        return false; // outside this goroutine's uncommitted reserve
     }
 
-    // Force copystack to copy the full old stack (see doc comment above).
-    unsafe { (*gp).sched.sp = 0 };
+    if fault_addr < base + page_size() {
+        // The goroutine consumed the entire reservation: genuine overflow.
+        // Async-signal-safe report (write(2) only), then abort.
+        let msg = b"[go-lib] goroutine stack overflow: reservation exhausted \
+(raise with GOLIB_STACK_RESERVE)\n";
+        unsafe {
+            libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+            libc::abort();
+        }
+    }
 
-    // Save old bounds before newstack() updates gp.stack.
-    let old_lo = stack_lo;
-    let old_hi = stack_hi;
+    // Commit pages down to the fault (plus headroom) and lower stack.lo.
+    unsafe { newstack(gp, fault_addr) };
 
-    // Grow the stack; adjust all GPRs that hold old-stack references so that
-    // the OS-retried faulting instruction succeeds on the new stack.
-    let delta = unsafe { newstack(gp) };
-    unsafe { update_sp_in_context(ctx, old_lo, old_hi, delta) };
+    // AArch64 pre-indexed stores (e.g. `stp x29, x30, [sp, #-16]!`) commit
+    // the base-register writeback even when the store data-aborts (observed
+    // on Apple Silicon and Linux AArch64 — see CHRONICLE "The
+    // Double-Decrement Bug").  The OS retries the whole instruction, which
+    // would decrement SP a second time; undo the first decrement so the
+    // retry lands where the caller expects.
+    #[cfg(target_arch = "aarch64")]
+    unsafe { correct_sp_writeback_in_context(ctx) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = ctx;
+
     true
 }
 
@@ -882,139 +923,29 @@ unsafe fn sp_predecrement_at_pc(pc: usize) -> usize {
     0
 }
 
-/// Update the interrupted register state saved in the signal `ucontext_t` after
-/// a goroutine stack has been grown.
+/// Undo the SP writeback of a faulting AArch64 pre-indexed store before the
+/// OS retries it.
 ///
-/// ## Two-range register adjustment
+/// This is the only register mutation left in the growth path: pre-indexed
+/// stores commit the base-register decrement even when the store data-aborts
+/// (observed on Apple Silicon and Linux AArch64), and the retry re-executes
+/// the decrement.  Everything else in the interrupted context is already
+/// correct because in-place growth relocates nothing.
 ///
-/// A function that overflows the guard page may compute a stack address via a
-/// large negative offset from the frame pointer — e.g.
-/// `lea rdi, [rbp − 4168]; call memset` — so RDI holds an address in the
-/// guard page (below `old_lo`).  Updating only RSP/RBP leaves RDI pointing to
-/// the now-unmapped guard page; the retry faults again immediately.
-///
-/// We scan the register file in two groups:
-///
-/// 1. **SP and FP only** (RSP, RBP / SP, x29):
-///    full range `[old_guard_lo, old_hi)`.  These definitively hold stack
-///    frame-chain pointers.
-///
-/// 2. **All other GPRs** (callee-saved RBX/R12–R15 + caller-saved/argument
-///    RAX–RDX/RSI/RDI/R8–R11 / x0–x28):
-///    narrow range `[old_guard_lo, old_lo)` — the guard page only.  This
-///    handles the `lea rdi, [rbp−N]` overflow-into-guard-page pattern while
-///    avoiding false-positive adjustments of heap pointers.  Callee-saved
-///    registers (RBX, R12–R15) commonly hold heap pointers (Vec/HashMap
-///    data pointers, Arc data, etc.) whose values can coincide with the
-///    usable-stack address range at scale; adjusting them in the full range
-///    caused channel-buffer discriminant flips observed at WORKERS=75 000
-///    (fixed in PR #23).
-///
-/// Platform-specific: Linux x86-64, Linux AArch64, macOS x86-64, macOS AArch64.
-#[cfg(not(windows))]
-unsafe fn update_sp_in_context(
-    ctx:    *mut libc::c_void,
-    old_lo: usize,
-    old_hi: usize,
-    delta:  isize,
-) {
-    // old_guard_lo: start of the old guard page (PROT_NONE region).
-    // No valid heap allocation can point into [old_guard_lo, old_lo).
-    let old_guard_lo = old_lo.saturating_sub(page_size());
-
-    /// Adjust `val` by `delta` iff it falls within `[lo, hi)`.
-    #[inline(always)]
-    fn adj(val: u64, lo: usize, hi: usize, delta: isize) -> u64 {
-        let v = val as usize;
-        if v >= lo && v < hi { (v as isize + delta) as u64 } else { val }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    unsafe {
-        use libc::{REG_RAX,REG_RBX,REG_RCX,REG_RDX,REG_RSI,REG_RDI,
-                   REG_RBP,REG_RSP,REG_R8,REG_R9,REG_R10,REG_R11,
-                   REG_R12,REG_R13,REG_R14,REG_R15};
-        let mc = &mut (*(ctx as *mut libc::ucontext_t)).uc_mcontext;
-        // SP + FP only: full range — these definitely point into the old stack.
-        for reg in [REG_RSP, REG_RBP] {
-            let v = mc.gregs[reg as usize] as u64;
-            mc.gregs[reg as usize] = adj(v, old_guard_lo, old_hi, delta) as libc::greg_t;
-        }
-        // Callee-saved (RBX, R12-R15) + caller-saved/argument: guard-page only.
-        // These registers commonly hold heap pointers (esp. RBX/R12-R15 for
-        // Vec/HashMap data pointers); adjusting them in the usable-stack
-        // range causes false positives at scale — observed channel-buffer
-        // discriminant flip after stack growth with 75k goroutines (PR #22+).
-        for reg in [REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15,
-                    REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI,
-                    REG_R8,  REG_R9,  REG_R10, REG_R11] {
-            let v = mc.gregs[reg as usize] as u64;
-            mc.gregs[reg as usize] = adj(v, old_guard_lo, old_lo, delta) as libc::greg_t;
-        }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+/// x86-64 needs no equivalent: a `push` that page-faults does not commit the
+/// RSP decrement (the push is architecturally atomic).
+#[cfg(all(not(windows), target_arch = "aarch64"))]
+unsafe fn correct_sp_writeback_in_context(ctx: *mut libc::c_void) {
+    #[cfg(target_os = "linux")]
     unsafe {
         let mc = &mut (*(ctx as *mut libc::ucontext_t)).uc_mcontext;
-        // SP and FP (x29): full range — definite stack pointers.
-        mc.sp       = adj(mc.sp,       old_guard_lo, old_hi, delta);
-        mc.regs[29] = adj(mc.regs[29], old_guard_lo, old_hi, delta);
-        // All other GPRs: guard-page only (avoid heap-pointer false positives).
-        for i in 0..=28usize {
-            if i == 29 { continue; }
-            mc.regs[i] = adj(mc.regs[i], old_guard_lo, old_lo, delta);
-        }
-        // AArch64 pre-indexed stores (e.g. `stp x29,x30,[sp,#-16]!`) commit
-        // the base-register update even on a data-abort on most implementations.
-        // Undo the pre-decrement so the retry instruction lands correctly.
         let correction = sp_predecrement_at_pc(mc.pc as usize) as u64;
         if correction != 0 { mc.sp += correction; }
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    unsafe {
-        let ss = &mut (*(*  (ctx as *mut libc::ucontext_t)).uc_mcontext).__ss;
-        // SP + FP: full range — these definitely point into the old stack.
-        ss.__rsp = adj(ss.__rsp, old_guard_lo, old_hi, delta);
-        ss.__rbp = adj(ss.__rbp, old_guard_lo, old_hi, delta);
-        // Callee-saved (RBX, R12-R15) + caller-saved: guard-page only.
-        // These registers commonly hold heap pointers (esp. RBX/R12-R15 for
-        // Vec/HashMap data pointers); adjusting them in the usable-stack
-        // range causes false positives at scale — observed channel-buffer
-        // discriminant flip after stack growth with 75k goroutines (PR #22+).
-        ss.__rbx = adj(ss.__rbx, old_guard_lo, old_lo, delta);
-        ss.__r12 = adj(ss.__r12, old_guard_lo, old_lo, delta);
-        ss.__r13 = adj(ss.__r13, old_guard_lo, old_lo, delta);
-        ss.__r14 = adj(ss.__r14, old_guard_lo, old_lo, delta);
-        ss.__r15 = adj(ss.__r15, old_guard_lo, old_lo, delta);
-        ss.__rax = adj(ss.__rax, old_guard_lo, old_lo, delta);
-        ss.__rcx = adj(ss.__rcx, old_guard_lo, old_lo, delta);
-        ss.__rdx = adj(ss.__rdx, old_guard_lo, old_lo, delta);
-        ss.__rsi = adj(ss.__rsi, old_guard_lo, old_lo, delta);
-        ss.__rdi = adj(ss.__rdi, old_guard_lo, old_lo, delta);
-        ss.__r8  = adj(ss.__r8,  old_guard_lo, old_lo, delta);
-        ss.__r9  = adj(ss.__r9,  old_guard_lo, old_lo, delta);
-        ss.__r10 = adj(ss.__r10, old_guard_lo, old_lo, delta);
-        ss.__r11 = adj(ss.__r11, old_guard_lo, old_lo, delta);
-        // Note: x86-64 `push rXX` that page-faults does NOT commit the RSP
-        // decrement (the push is atomic).  No SP correction is needed.
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     unsafe {
         let ss = &mut (*(*(ctx as *mut libc::ucontext_t)).uc_mcontext).__ss;
-        // SP and FP (__fp = x29): full range — definite stack pointers.
-        ss.__sp = adj(ss.__sp, old_guard_lo, old_hi, delta);
-        ss.__fp = adj(ss.__fp, old_guard_lo, old_hi, delta);
-        // All other GPRs (x0–x28): guard-page only.  Avoids false positives
-        // when a register coincidentally holds a heap pointer that falls in
-        // the old stack range — observed channel-buffer corruption at 75k
-        // goroutines when callee-saved x19–x28 were adjusted in the full
-        // range (PR #22 follow-up).
-        for i in 0..=28usize {
-            ss.__x[i] = adj(ss.__x[i], old_guard_lo, old_lo, delta);
-        }
-        // AArch64 pre-indexed stores commit SP before the data-abort.
         let correction = sp_predecrement_at_pc(ss.__pc as usize) as u64;
         if correction != 0 { ss.__sp += correction; }
     }
@@ -1046,41 +977,30 @@ unsafe fn update_sp_in_context(
 ///
 /// The reactive SIGBUS/SIGSEGV growth handler remains the safety net for the
 /// rare case where a goroutine exhausts the remaining guard zone between two
-/// scheduling points without ever calling `gosched`.
+/// scheduling points without ever calling `gosched` (and the only growth
+/// mechanism on Windows, which has no signal path).
+///
+/// Growth is in place (a page-commit inside the goroutine's reservation, see
+/// [`stack_grow_in_place`]) — no allocation, no copy, no pointer changes, so
+/// this checkpoint is dramatically cheaper than the historical
+/// pool-alloc + copystack + pool-free cycle it replaces.
 ///
 /// # Safety
 /// Must be called from g0; `gp` must be about to be resumed via `gogo`.
 pub(crate) unsafe fn grow_stack_if_needed(gp: *mut G) {
-    let sp   = unsafe { (*gp).sched.sp };
-    let lo   = unsafe { (*gp).stack.lo };
+    let sp = unsafe { (*gp).sched.sp };
+    let lo = unsafe { (*gp).stack.lo };
 
-    // sp == 0 means the goroutine has never run yet (initial call).
-    if sp == 0 || sp < lo + STACK_GUARD {
-        // Growing here avoids the SIGSEGV race on the very first quantum.
-        if sp != 0 {
-            // Stack is nearly full; proactively double it.
-            let old_stack = Stack {
-                lo: unsafe { (*gp).stack.lo },
-                hi: unsafe { (*gp).stack.hi },
-            };
-            let old_size = old_stack.hi - old_stack.lo;
-            if old_size < STACK_MAX {
-                let new_size  = (old_size * 2).min(STACK_MAX);
-                // Proactive growth runs on g0 (non-signal), so it may use the
-                // pooled allocator/free — reusing a cached stack of the target
-                // size class and returning the old one for a future grow.
-                let new_stack = unsafe {
-                    stack_pool_alloc(new_size)
-                        .expect("grow_stack_if_needed: allocation failed")
-                };
-                let delta = unsafe { copystack(gp, &old_stack, &new_stack) };
-                unsafe {
-                    (*gp).stack       = Stack { lo: new_stack.lo, hi: new_stack.hi };
-                    (*gp).stackguard0 = new_stack.lo + STACK_GUARD;
-                }
-                unsafe { stack_pool_free(&old_stack) };
-                let _ = delta;
-            }
+    // sp == 0 means the goroutine has never run yet (fresh stack — nothing
+    // to grow).  Otherwise grow when the saved SP is within STACK_GUARD of
+    // the committed boundary.
+    if sp != 0 && sp < lo + STACK_GUARD {
+        let hi        = unsafe { (*gp).stack.hi };
+        let committed = hi - lo;
+        let max_usable = stack_commit_max();
+        if committed < max_usable {
+            let new_size = (committed * 2).min(max_usable);
+            unsafe { stack_grow_in_place(gp, new_size) };
         }
     }
 }
@@ -1134,14 +1054,93 @@ mod tests {
     }
 
     /// stack_alloc_size: variable-size allocation round-trips correctly.
+    /// (Sizes are ≥ 16 KiB so they stay page-multiples on macOS AArch64.)
     #[test]
     fn variable_size_alloc() {
         unsafe {
-            for &size in &[8 * 1024usize, 16 * 1024, 32 * 1024, 64 * 1024] {
+            for &size in &[16 * 1024usize, 32 * 1024, 64 * 1024, 256 * 1024] {
                 let stack = stack_alloc_size(size).unwrap();
                 assert_eq!(stack.hi - stack.lo, size);
                 stack_free(&stack);
             }
+        }
+    }
+
+    /// Reservation invariants: committed region page-aligned at both ends,
+    /// `hi` is the top of a `stack_reserve_bytes()`-sized reservation.
+    #[test]
+    fn reservation_layout() {
+        let r = stack_reserve_bytes();
+        assert!(r.is_power_of_two());
+        assert!(r >= STACK_RESERVE_MIN && r <= STACK_MAX);
+        unsafe {
+            let s = stack_alloc_size(32 * 1024).unwrap();
+            assert_eq!(s.hi - s.lo, 32 * 1024);
+            assert_eq!(s.lo % page_size(), 0);
+            assert_eq!((s.hi - r) % page_size(), 0, "reservation base page-aligned");
+            stack_free(&s);
+        }
+    }
+
+    /// In-place growth: `stack.lo` moves down within the reservation, the
+    /// newly committed region is writable, `stack.hi` and existing stack
+    /// bytes do not move.
+    #[test]
+    fn grow_in_place_commits_below_lo() {
+        unsafe {
+            let stack = stack_alloc_size(32 * 1024).unwrap();
+            let gp = Box::into_raw(G::new(stack, 4242));
+            let hi     = (*gp).stack.hi;
+            let old_lo = (*gp).stack.lo;
+            // Plant a sentinel at the top of the stack: it must not move.
+            let top = (hi - 8) as *mut u64;
+            top.write(0x5EED_F00D_5EED_F00D);
+
+            stack_grow_in_place(gp, 128 * 1024);
+
+            assert_eq!((*gp).stack.hi, hi, "hi must never move");
+            assert_eq!(hi - (*gp).stack.lo, 128 * 1024);
+            assert!((*gp).stack.lo < old_lo);
+            assert_eq!((*gp).stackguard0, (*gp).stack.lo + STACK_GUARD);
+            assert_eq!(top.read(), 0x5EED_F00D_5EED_F00D, "no bytes moved");
+            // The newly committed region is writable down to the new lo.
+            let new_lo = (*gp).stack.lo;
+            (new_lo as *mut u64).write(0xABCD);
+            assert_eq!((new_lo as *mut u64).read(), 0xABCD);
+
+            let s = Stack { lo: (*gp).stack.lo, hi };
+            stack_free(&s);
+            drop(Box::from_raw(gp));
+        }
+    }
+
+    /// `newstack` commits down past a fault far below `lo` — the unprobed
+    /// multi-page-frame case (ring's `sub rsp, N` without stack probes) that
+    /// the relocating design could not recover.
+    #[cfg(not(windows))]
+    #[test]
+    fn newstack_covers_deep_fault() {
+        unsafe {
+            let stack = stack_alloc_size(32 * 1024).unwrap();
+            let gp = Box::into_raw(G::new(stack, 4243));
+            let hi = (*gp).stack.hi;
+            // Emulate a fault ~300 KiB below the top — many times the old
+            // committed size and far past any single guard page.
+            let fault = hi - 300 * 1024;
+            newstack(gp, fault);
+            let lo = (*gp).stack.lo;
+            assert!(lo <= fault - GROW_HEADROOM, "fault + headroom committed");
+            let committed = hi - lo;
+            assert!(
+                committed.is_power_of_two() || committed == stack_commit_max(),
+                "committed size stays pool-classable until the cap"
+            );
+            // The faulting address is now writable — the OS retry would succeed.
+            (fault as *mut u64).write(42);
+            assert_eq!((fault as *mut u64).read(), 42);
+            let s = Stack { lo, hi };
+            stack_free(&s);
+            drop(Box::from_raw(gp));
         }
     }
 
@@ -1198,7 +1197,7 @@ mod tests {
         // Don't mutate the process-global env in a way that races other tests;
         // just exercise the disabled-path wrappers by size outside pool range,
         // which always falls through to raw alloc/free regardless of the lever.
-        let size = 8 * 1024usize; // below POOL_MIN_CLASS → never pooled
+        let size = 4 * 1024 * 1024usize; // above POOL_MAX_CLASS → never pooled
         unsafe {
             let s = stack_pool_alloc(size).unwrap();
             assert_eq!(s.hi - s.lo, size);

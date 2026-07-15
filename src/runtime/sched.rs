@@ -15,10 +15,11 @@
 //!
 //! ### Stack-growth checkpoint (`execute`)
 //! Before every `gogo`, `execute` calls [`stack::grow_stack_if_needed`] to
-//! proactively double the stack when the saved SP is within `STACK_GUARD`
-//! (928 B) of the guard page — matching Go's `stackGuard`.  This is a
-//! belt-and-suspenders complement to the reactive SIGSEGV/SIGBUS handler in
-//! `stack.rs`.
+//! proactively double the committed stack (an in-place page commit inside
+//! the goroutine's reservation) when the saved SP is within `STACK_GUARD`
+//! (928 B) of the committed boundary — matching Go's `stackGuard`.  This is
+//! a belt-and-suspenders complement to the reactive SIGSEGV/SIGBUS handler
+//! in `stack.rs`, and the sole growth mechanism on Windows.
 //!
 //! ### Async preemption
 //! When `sysmon` detects that a goroutine has run for more than 10 ms it sets
@@ -1098,18 +1099,18 @@ unsafe extern "C" fn sigurg_handler(
         // ordinary (debug: wide) Rust frames before `mcall_asm` finally
         // switches to g0's stack.
         //
-        // If any of those writes lands in the guard page, the SIGSEGV/SIGBUS
-        // growth handler fires NESTED inside the preemption machinery — and
-        // that growth is unrecoverable: `update_sp_in_context` adjusts only
-        // RSP/RBP in the usable-stack range (heap-false-positive fix, PR #23),
-        // so live user register values that point into the old usable stack
-        // stay stale, get pushed into the trampoline's register-save frame
-        // AFTER copystack's conservative scan already ran, and are popped
-        // back into the resumed goroutine pointing at the freed (and quickly
-        // remapped, zero-filled) old stack.  Observed as `many_goroutines`
-        // resuming the spawner with zeroed callee-saved registers in debug
-        // builds (SIGSEGV on Linux, SIGABRT via the trampoline's RFLAGS
-        // corruption path on macOS).
+        // If any of those writes lands below the committed region, the
+        // SIGSEGV/SIGBUS growth handler fires NESTED inside the preemption
+        // machinery.  With in-place (reservation-based) growth that nested
+        // fault is recoverable — nothing relocates, so the trampoline's saved
+        // registers stay valid — but it still means taking a synchronous
+        // fault while half-way through injecting a preemption frame, a state
+        // we prefer never to enter.  (Under the historical relocating
+        // copystack this WAS unrecoverable: stale user registers were pushed
+        // into the register-save frame after the conservative scan ran, and
+        // popped back pointing at the freed old stack — observed as
+        // `many_goroutines` resuming the spawner with zeroed callee-saved
+        // registers in debug builds.)
         //
         // Mirrors Go's `isAsyncSafePoint` stack check (`asyncPreemptStack`):
         // when headroom is insufficient, simply skip — sysmon keeps
@@ -2492,19 +2493,21 @@ unsafe extern "C" fn goexit_trampoline() -> ! {
 ///
 /// Ported from `newproc1` + `gfget` in `runtime/proc.go`.
 ///
-/// `stack_bytes` is clamped to `[GOROUTINE_STACK_BYTES, STACK_MAX]` and
-/// rounded up to a power of two (the stack pool's size classes).  A large
-/// initial stack sidesteps reactive (signal-time) growth entirely for
-/// goroutines known to run deep, park-free call chains — e.g. TLS handshakes
-/// through rustls/ring, whose hand-written assembly performs large
-/// `sub rsp, N` adjustments without stack probes (see the module notes on
-/// guard-page overshoot in `stack.rs`).
+/// `stack_bytes` is clamped to `[GOROUTINE_STACK_BYTES, stack_alloc_max()]`
+/// (half the per-stack reservation — default 8 MiB, raise with
+/// `GOLIB_STACK_RESERVE`) and rounded up to a power of two (the stack pool's
+/// size classes).  Since growth became in-place (reservation-based), a large
+/// initial commit is a latency hint, not a correctness requirement: deep,
+/// park-free call chains — e.g. TLS handshakes through rustls/ring, whose
+/// hand-written assembly performs large unprobed `sub rsp, N` adjustments —
+/// now recover through reactive growth regardless of the initial size; a
+/// bigger initial commit merely skips the handful of growth faults.
 pub(crate) fn new_goroutine_sized(
     f:           impl FnOnce() + Send + 'static,
     stack_bytes: usize,
 ) -> *mut G {
     let stack_bytes = stack_bytes
-        .clamp(GOROUTINE_STACK_BYTES, super::stack::STACK_MAX)
+        .clamp(GOROUTINE_STACK_BYTES, super::stack::stack_alloc_max())
         .next_power_of_two();
     let goid = NEXT_GOID.fetch_add(1, Relaxed);
 

@@ -673,18 +673,17 @@ pub(crate) unsafe extern "C" fn async_preempt_trampoline() {
         // parity.  The System V ABI requires RSP%16 == 0 at every `call`
         // site; violating it makes any aligned SSE spill (`movaps`) in
         // async_preempt2 or its callees fault or corrupt.  Align dynamically
-        // and stash the pre-alignment RSP in STACK memory (not a register):
-        // stack words survive a copystack relocation because the conservative
-        // scan adjusts them, whereas a callee-saved register carried across
-        // the mcall suspension would go stale if the stack grows while the
-        // goroutine is parked.
+        // and stash the pre-alignment RSP in STACK memory (not a register).
+        // (Historically load-bearing under relocating copystack; with
+        // in-place growth stack words never move, but stack memory remains
+        // the simplest storage that survives the mcall suspension.)
         "mov rax, rsp",     // rax = frame base (user RAX already saved above)
         "and rsp, -16",     // drop 0 or 8 bytes — RSP%16 == 0
         "push rax",         // save frame base on the aligned stack (RSP%16 == 8)
         "sub rsp, 8",       // restore call-site alignment   (RSP%16 == 0)
         "call {ap2}",
         "add rsp, 8",
-        "pop rax",          // frame base back (adjusted by copystack if grown)
+        "pop rax",          // frame base back (stack words never move)
         "mov rsp, rax",     // undo the alignment — RSP = frame base
 
         // ── restore XMM registers ────────────────────────────────────────────
@@ -812,16 +811,16 @@ pub(crate) unsafe extern "C" fn async_preempt_trampoline() {
 
         // ── call async_preempt2 with Win64 shadow space ──────────────────────
         // Dynamically align (the interrupted RSP parity is unknown) and stash
-        // the pre-alignment RSP in STACK memory so copystack can relocate it —
-        // see the Unix body.  The sole delta is `sub rsp, 40` (8 realign + 32
-        // shadow) in place of the Unix `sub rsp, 8`.
+        // the pre-alignment RSP in STACK memory — see the Unix body.  The
+        // sole delta is `sub rsp, 40` (8 realign + 32 shadow) in place of the
+        // Unix `sub rsp, 8`.
         "mov rax, rsp",              // rax = frame base (user RAX already saved)
         "and rsp, -16",              // RSP % 16 == 0
         "push rax",                  // save frame base (RSP % 16 == 8)
         "sub rsp, 40",               // 8 realign + 32 shadow → RSP % 16 == 0
         "call {ap2}",
         "add rsp, 40",
-        "pop rax",                   // frame base back (adjusted by copystack)
+        "pop rax",                   // frame base back (stack words never move)
         "mov rsp, rax",              // undo alignment
 
         // ── restore XMM0–15 ──────────────────────────────────────────────────
